@@ -1,47 +1,140 @@
-name: Build WindowsiOS VM (Auto ISO)
+name: Build WindowsiOS IMG
 
 on:
   workflow_dispatch:
     inputs:
-      lang:
-        description: '언어 선택 (Korean 또는 English)'
+      iso_url:
+        description: 'WindowsArm64'
         required: true
-        default: 'Korean'
-        type: string
-      image_index:
-        description: '에디션 인덱스 (보통 1: Home, 6: Pro)'
+      disk_size:
+        description: '가상 디스크 크기 (예: 25G 또는 32G)'
         required: true
-        default: '1'
-        type: string
-      disk_size_gb:
-        description: '디스크 크기 GB (22~26 권장)'
-        required: true
-        default: '24'
-        type: string
+        default: '25G'
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
-      - name: 1. 러너 디스크 공간 확보
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h
-
-      - name: 2. 필수 도구 및 UEFI 펌웨어 설치
+      - name: 1. QEMU 및 필수 도구 설치
         run: |
           sudo apt-get update
-          sudo apt-get install -y wimtools parted dosfstools mtools p7zip-full qemu-efi-aarch64 aria2 zstd
+          sudo apt-get install -y qemu-system-arm qemu-utils qemu-efi-aarch64 genisoimage wget p7zip-full
 
-      - name: 3. Windows 11 ARM64 ISO 자동 링크 추출 및 다운로드
+      - name: 2. Windows 11 ISO 및 VirtIO 드라이버 다운로드
         run: |
-          mkdir -p work/iso work/out
-          curl -sL "https://raw.githubusercontent.com/pbatard/Fido/master/Fido.ps1" -o Fido.ps1
-          ISO_URL=$(pwsh -File Fido.ps1 -Win 11 -Arch Arm64 -Lang "${{ inputs.lang }}" -GetUrl | grep -E "^https://" | head -n 1)
-          echo "Resolved URL: $ISO_URL"
-          if [ -z "$ISO_URL" ]; then
-            echo "ISO URL 추출 실패 (MS 서버 차단 또는 파라미터 확인 필요)"
-            exit 1
-          fi
-          aria2c -x 16 -s 16 -k 1M -o win11.iso "$ISO_URL"
+          wget -O win11.iso "${{ github.event.inputs.iso_url }}"
+          wget -O virtio.iso "https://fedorapeople.org"
+
+      - name: 3. 무인 설치 응답 파일(autounattend.xml) ISO 생성
+        run: |
+          mkdir -p oem
+          cat << 'EOF' > oem/autounattend.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <unattend xmlns="urn:schemas-microsoft-com:unattend">
+            <settings pass="windowsPE">
+              <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+                <SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage>
+                <InputLocale>en-US</InputLocale>
+                <SystemLocale>en-US</SystemLocale>
+                <UILanguage>en-US</UILanguage>
+                <UserLocale>en-US</UserLocale>
+              </component>
+              <component name="Microsoft-Windows-PnpCustomizationsWinPE" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+                <DriverPaths>
+                  <PathAndCredentials wcm:action="add" wcm:keyValue="1"><Path>E:\viostor\w11\ARM64</Path></PathAndCredentials>
+                  <PathAndCredentials wcm:action="add" wcm:keyValue="2"><Path>E:\NetKVM\w11\ARM64</Path></PathAndCredentials>
+                </DriverPaths>
+              </component>
+              <component name="Microsoft-Windows-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+                <RunSynchronous>
+                  <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+                  <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+                  <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+                </RunSynchronous>
+                <DiskConfiguration>
+                  <Disk wcm:action="add">
+                    <DiskID>0</DiskID>
+                    <WillWipeDisk>true</WillWipeDisk>
+                    <CreatePartitions>
+                      <CreatePartition wcm:action="add"><Order>1</Order><Type>EFI</Type><Size>260</Size></CreatePartition>
+                      <CreatePartition wcm:action="add"><Order>2</Order><Type>MSR</Type><Size>128</Size></CreatePartition>
+                      <CreatePartition wcm:action="add"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>
+                    </CreatePartitions>
+                    <ModifyPartitions>
+                      <ModifyPartition wcm:action="add"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>
+                      <ModifyPartition wcm:action="add"><Order>2</Order><PartitionID>2</PartitionID></ModifyPartition>
+                      <ModifyPartition wcm:action="add"><Order>3</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>Windows</Label></ModifyPartition>
+                    </ModifyPartitions>
+                  </Disk>
+                </DiskConfiguration>
+                <ImageInstall>
+                  <OSImage>
+                    <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>
+                    <InstallFrom><MetaData wcm:action="add"><Key>/IMAGE/INDEX</Key><Value>1</Value></MetaData></InstallFrom>
+                  </OSImage>
+                </ImageInstall>
+                <UserData>
+                  <ProductKey><Key></Key><WillShowUI>Never</WillShowUI></ProductKey>
+                  <AcceptEula>true</AcceptEula>
+                </UserData>
+              </component>
+            </settings>
+            <settings pass="oobeSystem">
+              <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+                <OOBE>
+                  <HideEULAPage>true</HideEULAPage>
+                  <HideLocalAccountScreen>false</HideLocalAccountScreen>
+                  <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+                  <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+                  <ProtectYourPC>3</ProtectYourPC>
+                </OOBE>
+                <UserAccounts>
+                  <LocalAccounts>
+                    <LocalAccount wcm:action="add">
+                      <Name>User</Name>
+                      <Group>Administrators</Group>
+                      <Password><Value></Value><PlainText>true</PlainText></Password>
+                    </LocalAccount>
+                  </LocalAccounts>
+                </UserAccounts>
+                <AutoLogon>
+                  <Enabled>true</Enabled>
+                  <Username>User</Username>
+                  <Password><Value></Value><PlainText>true</PlainText></Password>
+                </AutoLogon>
+                <FirstLogonCommands>
+                  <SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>shutdown /s /t 10</CommandLine></SynchronousCommand>
+                </FirstLogonCommands>
+              </component>
+            </settings>
+          </unattend>
+          EOF
+          genisoimage -o autounattend.iso -J -r oem/
+
+      - name: 4. 디스크 및 UEFI 펌웨어 생성 후 무인 설치 실행
+        run: |
+          qemu-img create -f raw windows11.img ${{ github.event.inputs.disk_size }}
+          cp /usr/share/AAVMF/AAVMF_CODE.fd code.fd
+          cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
+          qemu-system-aarch64 \
+            -M virt -cpu max -smp 4 -m 4096 \
+            -bios code.fd \
+            -drive if=none,id=hd,file=windows11.img,format=raw \
+            -device virtio-blk-pci,drive=hd \
+            -drive if=none,id=cd1,file=win11.iso,media=cdrom \
+            -device usb-ehci -device usb-storage,drive=cd1 \
+            -drive if=none,id=cd2,file=virtio.iso,media=cdrom \
+            -device usb-storage,drive=cd2 \
+            -drive if=none,id=cd3,file=autounattend.iso,media=cdrom \
+            -device usb-storage,drive=cd3 \
+            -device ramfb -display none -serial stdio
+
+      - name: 5. 결과물 압축 및 업로드
+        run: |
+          7z a -mx=1 windows11-vm.7z windows11.img code.fd vars.fd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows11-vm-package
+          path: windows11-vm.7z
+
