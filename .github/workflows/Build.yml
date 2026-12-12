@@ -1,11 +1,12 @@
-name: Build WindowsiOS VM
+name: Build WindowsiOS VM (Auto ISO)
 
 on:
   workflow_dispatch:
     inputs:
-      iso_url:
-        description: 'Windows 11 ARM64 ISO 직링크 URL'
+      lang:
+        description: '언어 선택 (Korean 또는 English)'
         required: true
+        default: 'Korean'
         type: string
       image_index:
         description: '에디션 인덱스 (보통 1: Home, 6: Pro)'
@@ -31,12 +32,19 @@ jobs:
       - name: 2. 필수 도구 및 UEFI 펌웨어 설치
         run: |
           sudo apt-get update
-          sudo apt-get install -y wimtools parted dosfstools mtools p7zip-full qemu-efi-aarch64 aria2 zstd
+          sudo apt-get install -y wimtools parted dosfstools mtools p7zip-full qemu-efi-aarch64 aria2 zstd powershell
 
-      -  - name: 3. Windows 11 ARM64 ISO 다운로드
+      - name: 3. Windows 11 ARM64 ISO 자동 링크 추출 및 다운로드
         run: |
           mkdir -p work/iso work/out
-          aria2c -x 16 -s 16 -k 1M -o win11.iso "${{ inputs.iso_url }}"
+          curl -sL https://githubusercontent.com -o Fido.ps1
+          ISO_URL=$(pwsh -File Fido.ps1 -Win 11 -Arch Arm64 -Lang "${{ inputs.lang }}" -GetUrl | grep -E "^https://" | head -n 1)
+          echo "Resolved URL: $ISO_URL"
+          if [ -z "$ISO_URL" ]; then
+            echo "ISO URL 추출 실패"
+            exit 1
+          fi
+          aria2c -x 16 -s 16 -k 1M -o win11.iso "$ISO_URL"
 
       - name: 4. install.wim / install.esd 추출
         run: |
@@ -111,3 +119,4 @@ jobs:
           name: WindowsiOS-VM-Package
           path: WindowsiOS-VM.tar.zst
           retention-days: 3
+
