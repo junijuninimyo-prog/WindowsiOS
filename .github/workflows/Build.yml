@@ -32,91 +32,16 @@ jobs:
       - name: 2. 필수 도구 및 UEFI 펌웨어 설치
         run: |
           sudo apt-get update
-          sudo apt-get install -y wimtools parted dosfstools mtools p7zip-full qemu-efi-aarch64 aria2 zstd powershell
+          sudo apt-get install -y wimtools parted dosfstools mtools p7zip-full qemu-efi-aarch64 aria2 zstd
 
       - name: 3. Windows 11 ARM64 ISO 자동 링크 추출 및 다운로드
         run: |
           mkdir -p work/iso work/out
-          curl -sL https://githubusercontent.com -o Fido.ps1
+          curl -sL "https://raw.githubusercontent.com/pbatard/Fido/master/Fido.ps1" -o Fido.ps1
           ISO_URL=$(pwsh -File Fido.ps1 -Win 11 -Arch Arm64 -Lang "${{ inputs.lang }}" -GetUrl | grep -E "^https://" | head -n 1)
           echo "Resolved URL: $ISO_URL"
           if [ -z "$ISO_URL" ]; then
-            echo "ISO URL 추출 실패"
+            echo "ISO URL 추출 실패 (MS 서버 차단 또는 파라미터 확인 필요)"
             exit 1
           fi
           aria2c -x 16 -s 16 -k 1M -o win11.iso "$ISO_URL"
-
-      - name: 4. install.wim / install.esd 추출
-        run: |
-          7z x win11.iso sources/install.wim sources/install.esd -owork/iso -y
-          rm -f win11.iso
-          wiminfo work/iso/sources/install.* | grep -E "Index:|Name:"
-
-      - name: 5. GPT 파티션 생성 및 Windows 시스템 적용
-        run: |
-          IMG="work/out/windows11.img"
-          truncate -s ${{ inputs.disk_size_gb }}G "$IMG"
-
-          parted -s "$IMG" mklabel gpt
-          parted -s "$IMG" mkpart ESP fat32 1MiB 261MiB
-          parted -s "$IMG" set 1 esp on
-          parted -s "$IMG" mkpart BasicData ntfs 261MiB 100%
-
-          LOOP=$(sudo losetup --find --show --partscan "$IMG")
-          sudo mkfs.vfat -F 32 -n EFI "${LOOP}p1"
-          sudo mkfs.ntfs -f -L Windows "${LOOP}p2"
-
-          sudo mkdir -p /mnt/efi /mnt/win
-          sudo mount "${LOOP}p1" /mnt/efi
-          sudo mount "${LOOP}p2" /mnt/win
-
-          WIM_FILE=$(find work/iso/sources -name "install.*" | head -n 1)
-          sudo wimapply "$WIM_FILE" "${{ inputs.image_index }}" /mnt/win
-
-          sudo mkdir -p /mnt/efi/EFI/Boot /mnt/efi/EFI/Microsoft/Boot
-          sudo cp /mnt/win/Windows/Boot/EFI/bootmgfw.efi /mnt/efi/EFI/Boot/bootaa64.efi
-          sudo cp /mnt/win/Windows/Boot/EFI/bootmgfw.efi /mnt/efi/EFI/Microsoft/Boot/bootmgfw.efi
-          sudo cp -r /mnt/win/Windows/Boot/Fonts /mnt/efi/EFI/Microsoft/Boot/ || true
-          sudo cp -r /mnt/win/Windows/Boot/Resources /mnt/efi/EFI/Microsoft/Boot/ || true
-
-          if [ -f /mnt/win/Windows/Boot/EFI/BCD ]; then
-            sudo cp /mnt/win/Windows/Boot/EFI/BCD /mnt/efi/EFI/Microsoft/Boot/BCD
-          fi
-
-          sudo mkdir -p /mnt/win/Windows/Panther
-          cat << 'EOF' | sudo tee /mnt/win/Windows/Panther/unattend.xml > /dev/null
-          <?xml version="1.0" encoding="utf-8"?>
-          <unattend xmlns="urn:schemas-microsoft-com:unattend">
-            <settings pass="oobeSystem">
-              <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-                <OOBE>
-                  <HideEULAPage>true</HideEULAPage>
-                  <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
-                  <ProtectYourPC>3</ProtectYourPC>
-                </OOBE>
-              </component>
-            </settings>
-          </unattend>
-          EOF
-
-          sync
-          sudo umount /mnt/efi /mnt/win
-          sudo losetup -d "$LOOP"
-
-      - name: 6. 펌웨어 복사 및 압축
-        run: |
-          cp /usr/share/qemu-efi-aarch64/QEMU_EFI.fd work/out/code.fd
-          truncate -s 64M work/out/code.fd
-          cp /usr/share/qemu-efi-aarch64/QEMU_VARS.fd work/out/vars.fd
-          truncate -s 64M work/out/vars.fd
-
-          tar -I "zstd -T0 -6" -cf WindowsiOS-VM.tar.zst -C work/out .
-          ls -lh WindowsiOS-VM.tar.zst
-
-      - name: 7. 결과물 업로드
-        uses: actions/upload-artifact@v4
-        with:
-          name: WindowsiOS-VM-Package
-          path: WindowsiOS-VM.tar.zst
-          retention-days: 3
-
