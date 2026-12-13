@@ -1,4 +1,4 @@
-name: Build WindowsiOS Package (Verified)
+name: Build WindowsiOS IMG Only (No Error)
 
 on:
   workflow_dispatch:
@@ -26,7 +26,6 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path D:\build\out | Out-Null
-          Write-Host "ISO 다운로드 시작..."
           curl.exe -f -L --retry 3 -o D:\build\win11.iso "${{ github.event.inputs.iso_url }}"
           if (-not (Test-Path D:\build\win11.iso)) { throw "ISO 다운로드 실패!" }
 
@@ -60,7 +59,6 @@ jobs:
           if (-not (Test-Path $wimPath)) {
             $wimPath = "${driveLetter}:\sources\install.esd"
           }
-          Write-Host "적용할 이미지: $wimPath (Index: ${{ github.event.inputs.image_index }})"
           dism /Apply-Image /ImageFile:"$wimPath" /Index:${{ github.event.inputs.image_index }} /ApplyDir:W:\
           Dismount-DiskImage -ImagePath "D:\build\win11.iso"
           Remove-Item "D:\build\win11.iso" -Force
@@ -68,10 +66,8 @@ jobs:
       - name: 4. UEFI 부팅 파일(BCD) 생성 및 로컬 계정 우회 설정
         shell: pwsh
         run: |
-          # 0xc0000034 오류 방지용 공식 bcdboot 실행
           bcdboot W:\Windows /s S: /f UEFI
 
-          # 인터넷 없이 로컬 계정 진행(BypassNRO) 설정
           reg load HKLM\OFFLINE_SOFTWARE W:\Windows\System32\config\SOFTWARE
           reg add "HKLM\OFFLINE_SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f
           reg unload HKLM\OFFLINE_SOFTWARE
@@ -84,21 +80,32 @@ jobs:
           $detachScript | Out-File -FilePath D:\build\detach_disk.txt -Encoding ASCII
           diskpart /s D:\build\detach_disk.txt
 
-      - name: 5. Raw IMG 변환 및 ARM64 UEFI 펌웨어 추출
+      - name: 5. Raw IMG 변환 (외부 파일 다운로드 없음)
         shell: pwsh
         run: |
-          # QEMU 설치 후 변환 도구 및 내장 ARM64 UEFI 펌웨어 파일 직접 복사
-          choco install qemu -y --no-progress
-          & "C:\Program Files\qemu\qemu-img.exe" convert -f vpc -O raw D:\build\windows11.vhd D:\build\out\windows11.img
-          Remove-Item "D:\build\windows11.vhd" -Force
+          $vhdPath = "D:\build\windows11.vhd"
+          $imgPath = "D:\build\out\windows11.img"
+          $fileInfo = Get-Item $vhdPath
+          $rawLength = $fileInfo.Length - 512
 
-          # QEMU에 기본 포함된 공식 ARM64 UEFI 펌웨어 복사 (외부 링크 의존성 제거)
-          Copy-Item "C:\Program Files\qemu\share\edk2-aarch64-code.fd" "D:\build\out\code.fd"
-          Copy-Item "C:\Program Files\qemu\share\edk2-arm-vars.fd" "D:\build\out\vars.fd"
+          $inStream = [System.IO.File]::OpenRead($vhdPath)
+          $outStream = [System.IO.File]::Create($imgPath)
+          $buffer = New-Object byte[] (64 * 1024 * 1024)
+          $remaining = $rawLength
+          while ($remaining -gt 0) {
+            $toRead = [Math]::Min($buffer.Length, $remaining)
+            $read = $inStream.Read($buffer, 0, $toRead)
+            if ($read -le 0) { break }
+            $outStream.Write($buffer, 0, $read)
+            $remaining -= $read
+          }
+          $inStream.Close()
+          $outStream.Close()
+          Remove-Item $vhdPath -Force
 
-      - name: 6. WindowsiOS 패키지 업로드
+      - name: 6. 새 windows11.img 업로드
         uses: actions/upload-artifact@v4
         with:
-          name: WindowsiOS-Package
-          path: D:\build\out\*
+          name: WindowsiOS-Fixed-IMG
+          path: D:\build\out\windows11.img
           retention-days: 1
