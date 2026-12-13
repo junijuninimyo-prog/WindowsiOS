@@ -10,7 +10,7 @@ on:
       disk_size_gb:
         description: '가상 디스크 크기 (GB)'
         required: false
-        default: '14'
+        default: '18'
         type: string
       image_index:
         description: 'ISO 내부 Windows 에디션 번호 (Tiny11은 1)'
@@ -32,7 +32,7 @@ jobs:
       - name: 2. 가상 디스크(VHD) 생성 및 UEFI 파티션 포맷
         shell: pwsh
         run: |
-          $sizeMB = [int]"${{ github.event.inputs.disk_size_gb }}" * 1024
+          $sizeMB = [long]"${{ github.event.inputs.disk_size_gb }}" * 1024
           $diskpartScript = @"
           create vdisk file="D:\build\windows11.vhd" maximum=$sizeMB type=fixed
           select vdisk file="D:\build\windows11.vhd"
@@ -80,20 +80,19 @@ jobs:
           $detachScript | Out-File -FilePath D:\build\detach_disk.txt -Encoding ASCII
           diskpart /s D:\build\detach_disk.txt
 
-      - name: 5. Raw IMG 변환 (외부 파일 다운로드 없음)
+      - name: 5. Raw IMG 변환
         shell: pwsh
         run: |
           $vhdPath = "D:\build\windows11.vhd"
           $imgPath = "D:\build\out\windows11.img"
           $fileInfo = Get-Item $vhdPath
-          $rawLength = $fileInfo.Length - 512
+          [long]$remaining = $fileInfo.Length - 512
 
           $inStream = [System.IO.File]::OpenRead($vhdPath)
           $outStream = [System.IO.File]::Create($imgPath)
           $buffer = New-Object byte[] (64 * 1024 * 1024)
-          $remaining = $rawLength
           while ($remaining -gt 0) {
-            $toRead = [Math]::Min($buffer.Length, $remaining)
+            [int]$toRead = if ($remaining -lt $buffer.Length) { [int]$remaining } else { $buffer.Length }
             $read = $inStream.Read($buffer, 0, $toRead)
             if ($read -le 0) { break }
             $outStream.Write($buffer, 0, $read)
