@@ -1,109 +1,104 @@
-name: Build WindowsiOS Package (Fail-Safe)
+name: Build WindowsiOS Package (Verified)
 
 on:
   workflow_dispatch:
     inputs:
       iso_url:
-        description: 'Windows 11 ARM64 ISO Direct Download URL'
+        description: 'Windows 11 ARM64 ISO 다운로드 직링크'
         required: true
-      disk_size:
-        description: 'Disk Size (e.g. 14G)'
-        required: true
-        default: '14G'
+        type: string
+      disk_size_gb:
+        description: '가상 디스크 크기 (GB)'
+        required: false
+        default: '14'
+        type: string
+      image_index:
+        description: 'ISO 내부 Windows 에디션 번호 (Tiny11은 1)'
+        required: false
+        default: '1'
+        type: string
 
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 60
-
     steps:
-      - name: 1. Clean Disk & Verify Space
+      - name: 1. 작업 폴더 생성 및 ISO 다운로드
+        shell: pwsh
         run: |
-          set -e
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
-          sudo apt-get clean
-          df -h /
+          New-Item -ItemType Directory -Force -Path D:\build\out | Out-Null
+          Write-Host "ISO 다운로드 시작..."
+          curl.exe -f -L --retry 3 -o D:\build\win11.iso "${{ github.event.inputs.iso_url }}"
+          if (-not (Test-Path D:\build\win11.iso)) { throw "ISO 다운로드 실패!" }
 
-      - name: 2. Install Tools (With Retry)
+      - name: 2. 가상 디스크(VHD) 생성 및 UEFI 파티션 포맷
+        shell: pwsh
         run: |
-          set -e
-          sudo apt-get update -y
-          sudo apt-get install -y wimtools p7zip-full parted dosfstools ntfs-3g qemu-efi-aarch64
+          $sizeMB = [int]"${{ github.event.inputs.disk_size_gb }}" * 1024
+          $diskpartScript = @"
+          create vdisk file="D:\build\windows11.vhd" maximum=$sizeMB type=fixed
+          select vdisk file="D:\build\windows11.vhd"
+          attach vdisk
+          convert gpt
+          create partition efi size=260
+          format quick fs=fat32 label="System"
+          assign letter=S
+          create partition msr size=16
+          create partition primary
+          format quick fs=ntfs label="Windows"
+          assign letter=W
+          exit
+          "@
+          $diskpartScript | Out-File -FilePath D:\build\create_disk.txt -Encoding ASCII
+          diskpart /s D:\build\create_disk.txt
 
-      - name: 3. Download & Verify ISO
+      - name: 3. ISO 마운트 및 Windows 이미지 적용 (DISM)
+        shell: pwsh
         run: |
-          set -e
-          curl -L --retry 5 --retry-delay 5 --connect-timeout 30 --fail "${{ github.event.inputs.iso_url }}" -o win11.iso
-          FILE_SIZE=$(stat -c%s win11.iso)
-          echo "Downloaded size: $FILE_SIZE bytes"
-          if [ "$FILE_SIZE" -lt 2000000000 ]; then
-            echo "Error: ISO file is too small (under 2GB). Check if the link expired or returned HTML."
-            exit 1
-          fi
+          $mountResult = Mount-DiskImage -ImagePath "D:\build\win11.iso" -PassThru
+          $driveLetter = ($mountResult | Get-Volume).DriveLetter
+          $wimPath = "${driveLetter}:\sources\install.wim"
+          if (-not (Test-Path $wimPath)) {
+            $wimPath = "${driveLetter}:\sources\install.esd"
+          }
+          Write-Host "적용할 이미지: $wimPath (Index: ${{ github.event.inputs.image_index }})"
+          dism /Apply-Image /ImageFile:"$wimPath" /Index:${{ github.event.inputs.image_index }} /ApplyDir:W:\
+          Dismount-DiskImage -ImagePath "D:\build\win11.iso"
+          Remove-Item "D:\build\win11.iso" -Force
 
-      - name: 4. Extract & Check Architecture
+      - name: 4. UEFI 부팅 파일(BCD) 생성 및 로컬 계정 우회 설정
+        shell: pwsh
         run: |
-          set -e
-          7z x win11.iso -oiso_extracted -y
-          rm -f win11.iso
-          WIM_FILE=$(find iso_extracted/sources -iname "install.wim" -o -iname "install.esd" | head -n 1)
-          if [ -z "$WIM_FILE" ]; then
-            echo "Error: install.wim or install.esd not found in ISO."
-            exit 1
-          fi
-          wiminfo "$WIM_FILE"
-          if ! wiminfo "$WIM_FILE" | grep -qi "ARM64"; then
-            echo "Error: This ISO is NOT ARM64! Use a Windows 11 ARM64 ISO."
-            exit 1
-          fi
+          # 0xc0000034 오류 방지용 공식 bcdboot 실행
+          bcdboot W:\Windows /s S: /f UEFI
 
-      - name: 5. Build Bootable Disk Image
+          # 인터넷 없이 로컬 계정 진행(BypassNRO) 설정
+          reg load HKLM\OFFLINE_SOFTWARE W:\Windows\System32\config\SOFTWARE
+          reg add "HKLM\OFFLINE_SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f
+          reg unload HKLM\OFFLINE_SOFTWARE
+
+          $detachScript = @"
+          select vdisk file="D:\build\windows11.vhd"
+          detach vdisk
+          exit
+          "@
+          $detachScript | Out-File -FilePath D:\build\detach_disk.txt -Encoding ASCII
+          diskpart /s D:\build\detach_disk.txt
+
+      - name: 5. Raw IMG 변환 및 ARM64 UEFI 펌웨어 추출
+        shell: pwsh
         run: |
-          set -e
-          truncate -s ${{ github.event.inputs.disk_size }} windows11.img
-          parted -s windows11.img mklabel gpt
-          parted -s windows11.img mkpart ESP fat32 1MiB 261MiB
-          parted -s windows11.img set 1 esp on
-          parted -s windows11.img mkpart primary ntfs 261MiB 100%
+          # QEMU 설치 후 변환 도구 및 내장 ARM64 UEFI 펌웨어 파일 직접 복사
+          choco install qemu -y --no-progress
+          & "C:\Program Files\qemu\qemu-img.exe" convert -f vpc -O raw D:\build\windows11.vhd D:\build\out\windows11.img
+          Remove-Item "D:\build\windows11.vhd" -Force
 
-          LOOP_DEV=$(sudo losetup --find --show --partscan windows11.img)
-          sudo partprobe "$LOOP_DEV"
-          sleep 2
-          sudo mkfs.fat -F32 "${LOOP_DEV}p1"
-          sudo mkfs.ntfs -f -L "Windows" "${LOOP_DEV}p2"
+          # QEMU에 기본 포함된 공식 ARM64 UEFI 펌웨어 복사 (외부 링크 의존성 제거)
+          Copy-Item "C:\Program Files\qemu\share\edk2-aarch64-code.fd" "D:\build\out\code.fd"
+          Copy-Item "C:\Program Files\qemu\share\edk2-arm-vars.fd" "D:\build\out\vars.fd"
 
-          WIM_FILE=$(find iso_extracted/sources -iname "install.wim" -o -iname "install.esd" | head -n 1)
-          sudo wimapply "$WIM_FILE" 1 "${LOOP_DEV}p2"
-          rm -rf iso_extracted
-
-          sudo mkdir -p /mnt/esp /mnt/win
-          sudo mount "${LOOP_DEV}p1" /mnt/esp
-          sudo mount "${LOOP_DEV}p2" /mnt/win
-          sudo mkdir -p /mnt/esp/EFI/Microsoft/Boot /mnt/esp/EFI/Boot
-          sudo cp -r /mnt/win/Windows/Boot/EFI/* /mnt/esp/EFI/Microsoft/Boot/
-          sudo cp /mnt/win/Windows/Boot/EFI/bootmgfw.efi /mnt/esp/EFI/Boot/bootaa64.efi
-          if [ -f /mnt/win/Windows/System32/config/BCD-Template ]; then
-            sudo cp /mnt/win/Windows/System32/config/BCD-Template /mnt/esp/EFI/Microsoft/Boot/BCD
-          fi
-
-          sync
-          sudo umount /mnt/esp /mnt/win
-          sudo losetup -d "$LOOP_DEV"
-
-      - name: 6. Generate Firmware & Package
-        run: |
-          set -e
-          mkdir -p WindowsiOS_Package
-          mv windows11.img WindowsiOS_Package/
-          truncate -s 64M WindowsiOS_Package/code.fd
-          dd if=/usr/share/qemu-efi-aarch64/QEMU_EFI.fd of=WindowsiOS_Package/code.fd conv=notrunc
-          truncate -s 64M WindowsiOS_Package/vars.fd
-          ls -lh WindowsiOS_Package/
-
-      - name: 7. Upload Artifact
+      - name: 6. WindowsiOS 패키지 업로드
         uses: actions/upload-artifact@v4
         with:
           name: WindowsiOS-Package
-          path: WindowsiOS_Package/
-          compression-level: 1
-          if-no-files-found: error
+          path: D:\build\out\*
+          retention-days: 1
