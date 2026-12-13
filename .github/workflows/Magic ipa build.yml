@@ -76,11 +76,13 @@ jobs:
                   if skip_block <= 0:
                       skip_block = 0
                   continue
+              if "addInteraction(interaction)" in line or "removeInteraction(interaction)" in line:
+                  continue
               new_lines.append(line)
 
           with open(path, "w", encoding="utf-8") as f:
               f.writelines(new_lines)
-          print("Patched HingeSensorView.swift successfully")
+          print("Patched HingeSensorView.swift completely")
           '
 
       - name: Build iOS C/C++ dependencies
@@ -133,4 +135,3 @@ jobs:
         with:
           name: Windows-iOS-MagicKeyboard-SideStore
           path: out/Windows-iOS-MagicKeyboard-SideStore.ipa
-
