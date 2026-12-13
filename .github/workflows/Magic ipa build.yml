@@ -104,37 +104,40 @@ jobs:
             xcodegen generate
           fi
           PROJECT_FILE=$(ls -d *.xcodeproj | head -n 1)
-          set -o pipefail
           xcodebuild \
             -project "$PROJECT_FILE" \
             -scheme WindowsiOS \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath DerivedData \
+            CONFIGURATION_BUILD_DIR="$PWD/build_out" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build | tee ../build.log | tail -n 30
+            build
 
       - name: Package SideStore-compatible unsigned IPA
         run: |
           mkdir -p out Payload
-          APP_PATH=$(find . -type d -name "*.app" | grep "Release-iphoneos" | head -n 1)
+          APP_PATH=$(find ios/build_out -maxdepth 2 -type d -name "*.app" | head -n 1)
           echo "Found APP_PATH: $APP_PATH"
-          if [ -z "$APP_PATH" ]; then
-            echo "ERROR: .app bundle not found!"
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: .app bundle not found! Searching all .app directories:"
             find . -name "*.app"
             exit 1
           fi
-          cp -r "$APP_PATH" Payload/
+          cp -R "$APP_PATH" Payload/
           rm -rf Payload/*.app/Extensions Payload/*.app/PlugIns
           zip -qry out/Windows-iOS-MagicKeyboard-SideStore.ipa Payload
-          ls -lh out/
+          ls -lh out/Windows-iOS-MagicKeyboard-SideStore.ipa
+          FILE_SIZE=$(stat -f%z out/Windows-iOS-MagicKeyboard-SideStore.ipa)
+          if [ "$FILE_SIZE" -lt 5000000 ]; then
+            echo "ERROR: IPA file size is too small ($FILE_SIZE bytes)!"
+            exit 1
+          fi
 
       - name: Upload Patched SideStore IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Windows-iOS-MagicKeyboard-SideStore
           path: out/Windows-iOS-MagicKeyboard-SideStore.ipa
-
