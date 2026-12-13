@@ -1,0 +1,23 @@
+name: Get UEFI Firmware Only (10s)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - name: ARM64 UEFI 펌웨어 추출
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-efi-aarch64
+          mkdir -p out
+          cp /usr/share/AAVMF/AAVMF_CODE.fd out/code.fd
+          cp /usr/share/AAVMF/AAVMF_VARS.fd out/vars.fd
+
+      - name: code.fd 및 vars.fd 업로드
+        uses: actions/upload-artifact@v4
+        with:
+          name: WindowsiOS-Firmware
+          path: out/*
+          retention-days: 1
