@@ -32,19 +32,18 @@ jobs:
 
           for p in pr7.patch pr8.patch; do
             echo "=== Applying $p ==="
-            if ! git apply --3way "$p"; then
-              echo "Conflict detected in $p, resolving markers..."
-              python3 -c '
+            git apply --3way "$p" || true
+            python3 -c '
           import glob, re
 
-          for path in glob.glob("ios/Sources/*.swift") + glob.glob("core/*.[chm]*"):
+          for path in glob.glob("**/*", recursive=True):
               try:
                   with open(path, "r", encoding="utf-8") as f:
                       content = f.read()
                   if "<<<<<<<" in content:
-                      print("Resolving conflict in:", path)
+                      print("Resolving conflict markers in:", path)
                       resolved = re.sub(
-                          r"<<<<<<< ours\n.*?\n=======\n(.*?)\n>>>>>>> theirs\n?",
+                          r"<<<<<<< .*?\n.*?\n=======\n(.*?)\n>>>>>>> .*?\n?",
                           r"\1\n",
                           content,
                           flags=re.DOTALL
@@ -54,7 +53,6 @@ jobs:
               except Exception:
                   pass
           '
-            fi
           done
           rm -f pr7.patch pr8.patch
 
@@ -83,11 +81,16 @@ jobs:
             -scheme WindowsiOS \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath ../build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build | grep -E "error:|BUILD SUCCEEDED|BUILD FAILED" -C 2 || exit 1
+            build 2>&1 | tee ../build.log | grep -E "\.swift:[0-9]+:[0-9]+: error:|error: " -A 3 || {
+              echo "=== FULL ERROR TAIL ==="
+              grep -n "error:" ../build.log | head -n 20
+              exit 1
+            }
 
       - name: Package SideStore-compatible unsigned IPA
         run: |
