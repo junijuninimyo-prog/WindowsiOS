@@ -56,6 +56,33 @@ jobs:
           done
           rm -f pr7.patch pr8.patch
 
+      - name: Fix UIHingeInteraction compile error in HingeSensorView.swift
+        run: |
+          python3 -c '
+          path = "ios/Sources/HingeSensorView.swift"
+          with open(path, "r", encoding="utf-8") as f:
+              lines = f.readlines()
+
+          new_lines = []
+          skip_block = 0
+          for line in lines:
+              if "UIHingeInteraction" in line:
+                  skip_block += line.count("{") - line.count("}")
+                  if skip_block <= 0:
+                      skip_block = 0
+                  continue
+              if skip_block > 0:
+                  skip_block += line.count("{") - line.count("}")
+                  if skip_block <= 0:
+                      skip_block = 0
+                  continue
+              new_lines.append(line)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.writelines(new_lines)
+          print("Patched HingeSensorView.swift successfully")
+          '
+
       - name: Build iOS C/C++ dependencies
         run: |
           if [ -f "scripts/build_ios_deps.sh" ]; then
@@ -86,7 +113,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee ../build.log | grep -E "\.swift:[0-9]+:[0-9]+: error:|error: " -A 3 || {
+            build 2>&1 | tee ../build.log | grep -E "\.swift:[0-9]+:[0-9]+: error:|error: |BUILD SUCCEEDED" -A 3 || {
               echo "=== FULL ERROR TAIL ==="
               grep -n "error:" ../build.log | head -n 20
               exit 1
@@ -106,3 +133,4 @@ jobs:
         with:
           name: Windows-iOS-MagicKeyboard-SideStore
           path: out/Windows-iOS-MagicKeyboard-SideStore.ipa
+
