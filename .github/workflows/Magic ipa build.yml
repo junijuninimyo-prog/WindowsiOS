@@ -16,29 +16,56 @@ jobs:
       - name: Configure Git user
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@https://github.com"
+          git config user.email "bot@example.com"
 
       - name: Install build dependencies via Homebrew
         run: |
           brew update
           brew install xcodegen meson ninja pkg-config llvm lld python@3
 
-      - name: Fetch and apply Elvis-Luo PR #7 & #8
+      - name: Fetch and cleanly merge Elvis-Luo PR #7 & #8
         run: |
-          curl -fsSL https://github.com -o pr7.patch
-          curl -fsSL https://github.com -o pr8.patch
-          git apply --3way pr7.patch || echo "PR #7 conflict or already applied"
-          git apply --3way pr8.patch || echo "PR #8 conflict or already applied"
+          HOST="github.com"
+          REPO="ammaarreshi/WindowsiOS"
+          curl -fsSL "https://${HOST}/${REPO}/pull/7.patch" -o pr7.patch
+          curl -fsSL "https://${HOST}/${REPO}/pull/8.patch" -o pr8.patch
+
+          for p in pr7.patch pr8.patch; do
+            echo "=== Applying $p ==="
+            if ! git apply --3way "$p"; then
+              echo "Conflict detected in $p, resolving markers..."
+              python3 -c '
+          import glob, re
+
+          for path in glob.glob("ios/Sources/*.swift") + glob.glob("core/*.[chm]*"):
+              try:
+                  with open(path, "r", encoding="utf-8") as f:
+                      content = f.read()
+                  if "<<<<<<<" in content:
+                      print("Resolving conflict in:", path)
+                      resolved = re.sub(
+                          r"<<<<<<< ours\n.*?\n=======\n(.*?)\n>>>>>>> theirs\n?",
+                          r"\1\n",
+                          content,
+                          flags=re.DOTALL
+                      )
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(resolved)
+              except Exception:
+                  pass
+          '
+            fi
+          done
           rm -f pr7.patch pr8.patch
 
-      - name: Build iOS C/C++ dependencies (libffi, glib, libslirp)
+      - name: Build iOS C/C++ dependencies
         run: |
           if [ -f "scripts/build_ios_deps.sh" ]; then
             chmod +x scripts/build_ios_deps.sh
             ./scripts/build_ios_deps.sh
           fi
 
-      - name: Build core engine and iOS static library (libwinvm.a)
+      - name: Build core engine and iOS static library
         run: |
           export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
           make -j$(sysctl -n hw.ncpu) ios-lib
@@ -50,17 +77,17 @@ jobs:
             xcodegen generate
           fi
           PROJECT_FILE=$(ls -d *.xcodeproj | head -n 1)
-          SCHEME_NAME=$(xcodebuild -list -project "$PROJECT_FILE" | awk '/Schemes:/{getline; print; exit}' | xargs)
+          set -o pipefail
           xcodebuild \
             -project "$PROJECT_FILE" \
-            -scheme "$SCHEME_NAME" \
+            -scheme WindowsiOS \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath ../build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build | grep -E "error:|BUILD SUCCEEDED|BUILD FAILED" -C 2 || exit 1
 
       - name: Package SideStore-compatible unsigned IPA
         run: |
@@ -76,5 +103,3 @@ jobs:
         with:
           name: Windows-iOS-MagicKeyboard-SideStore
           path: out/Windows-iOS-MagicKeyboard-SideStore.ipa
-
-          
