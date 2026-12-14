@@ -24,15 +24,21 @@ jobs:
     steps:
       - name: 1. 작업 폴더 생성 및 Tiny11 ISO / VirtIO ARM64 / Edge 다운로드
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force -Path D:\build\out | Out-Null
-          curl.exe -f -L --retry 3 -o D:\build\win11.iso "${{ github.event.inputs.iso_url }}"
-          if (-not (Test-Path D:\build\win11.iso)) { throw "Tiny11 ISO 다운로드 실패!" }
+          curl.exe -f -L -A "Mozilla/5.0" --retry 3 -o D:\build\win11.iso "${{ github.event.inputs.iso_url }}"
+          if (-not (Test-Path D:\build\win11.iso) -or ((Get-Item D:\build\win11.iso).Length -lt 1GB)) {
+            throw "Tiny11 ISO 다운로드 실패! 입력한 iso_url이 직링크인지 확인하세요."
+          }
 
-          curl.exe -f -L --retry 3 -o D:\build\virtio.iso "https://github.com"
-          if (-not (Test-Path D:\build\virtio.iso)) { throw "VirtIO ARM64 ISO 다운로드 실패!" }
+          gh release download -R qemus/virtiso-arm -p "*.iso" -D D:\build
+          $virtFile = Get-ChildItem D:\build\*.iso | Where-Object { $_.Name -ne "win11.iso" } | Select-Object -First 1
+          if (-not $virtFile) { throw "VirtIO ARM64 ISO 다운로드 실패!" }
+          Rename-Item $virtFile.FullName -NewName "virtio.iso"
 
-          curl.exe -f -L --retry 3 -o D:\build\EdgeSetup.msi "https://microsoft.com"
+          winget download --id Microsoft.Edge --architecture arm64 --accept-package-agreements --accept-source-agreements -d D:\build\edge
 
       - name: 2. 가상 디스크(VHD) 생성 및 UEFI 파티션 포맷
         shell: pwsh
@@ -55,27 +61,25 @@ jobs:
           $diskpartScript | Out-File -FilePath D:\build\create_disk.txt -Encoding ASCII
           diskpart /s D:\build\create_disk.txt
 
-      - name: 3. Tiny11 이미지 적용 및 VirtIO ARM64 드라이버·Edge 통합 (DISM)
+      - name: 3. Tiny11 이미지 적용 및 VirtIO ARM64 드라이버·Edge 통합 (7z + DISM)
         shell: pwsh
         run: |
-          $mountResult = Mount-DiskImage -ImagePath "D:\build\win11.iso" -PassThru
-          $driveLetter = ($mountResult | Get-Volume).DriveLetter
-          $wimPath = "${driveLetter}:\sources\install.wim"
-          if (-not (Test-Path $wimPath)) {
-            $wimPath = "${driveLetter}:\sources\install.esd"
-          }
-          dism /Apply-Image /ImageFile:"$wimPath" /Index:${{ github.event.inputs.image_index }} /ApplyDir:W:\
-          Dismount-DiskImage -ImagePath "D:\build\win11.iso"
+          7z e "D:\build\win11.iso" "sources\install.*" -o"D:\build" -y
+          $wimPath = Get-ChildItem "D:\build\install.*" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $wimPath) { throw "ISO 내부에서 install.wim 또는 install.esd를 찾을 수 없습니다!" }
           Remove-Item "D:\build\win11.iso" -Force
 
-          $virtMount = Mount-DiskImage -ImagePath "D:\build\virtio.iso" -PassThru
-          $virtDrive = ($virtMount | Get-Volume).DriveLetter
-          dism /Image:W:\ /Add-Driver /Driver:"${virtDrive}:\" /Recurse /ForceUnsigned
-          Dismount-DiskImage -ImagePath "D:\build\virtio.iso"
-          Remove-Item "D:\build\virtio.iso" -Force
+          dism /Apply-Image /ImageFile:"$wimPath" /Index:${{ github.event.inputs.image_index }} /ApplyDir:W:\
+          if ($LASTEXITCODE -ne 0) { throw "DISM Apply-Image 실패!" }
+          Remove-Item "$wimPath" -Force
 
-          if (Test-Path D:\build\EdgeSetup.msi) {
-            Copy-Item "D:\build\EdgeSetup.msi" -Destination "W:\EdgeSetup.msi" -Force
+          7z x "D:\build\virtio.iso" -o"D:\build\virtio" -y | Out-Null
+          dism /Image:W:\ /Add-Driver /Driver:"D:\build\virtio" /Recurse /ForceUnsigned
+          Remove-Item "D:\build\virtio.iso", "D:\build\virtio" -Recurse -Force
+
+          $edgeInstaller = Get-ChildItem "D:\build\edge\*" -Include *.msi, *.exe | Select-Object -First 1
+          if ($edgeInstaller) {
+            Copy-Item $edgeInstaller.FullName -Destination "W:\EdgeSetup$($edgeInstaller.Extension)" -Force
           }
 
       - name: 4. UEFI 부팅 파일(BCD) 생성 및 로컬 계정 우회 설정
