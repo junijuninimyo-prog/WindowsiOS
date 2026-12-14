@@ -1,16 +1,16 @@
-name: Build WindowsiOS IMG Only (No Error)
+name: Build Tiny11 WindowsiOS IMG (Drivers + Edge)
 
 on:
   workflow_dispatch:
     inputs:
       iso_url:
-        description: 'Windows 11 ARM64 ISO 다운로드 직링크'
+        description: 'Tiny11 ARM64 ISO 다운로드 직링크'
         required: true
         type: string
       disk_size_gb:
         description: '가상 디스크 크기 (GB)'
         required: false
-        default: '18'
+        default: '16'
         type: string
       image_index:
         description: 'ISO 내부 Windows 에디션 번호 (Tiny11은 1)'
@@ -22,12 +22,17 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - name: 1. 작업 폴더 생성 및 ISO 다운로드
+      - name: 1. 작업 폴더 생성 및 Tiny11 ISO / VirtIO ARM64 / Edge 다운로드
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path D:\build\out | Out-Null
           curl.exe -f -L --retry 3 -o D:\build\win11.iso "${{ github.event.inputs.iso_url }}"
-          if (-not (Test-Path D:\build\win11.iso)) { throw "ISO 다운로드 실패!" }
+          if (-not (Test-Path D:\build\win11.iso)) { throw "Tiny11 ISO 다운로드 실패!" }
+
+          curl.exe -f -L --retry 3 -o D:\build\virtio.iso "https://github.com"
+          if (-not (Test-Path D:\build\virtio.iso)) { throw "VirtIO ARM64 ISO 다운로드 실패!" }
+
+          curl.exe -f -L --retry 3 -o D:\build\EdgeSetup.msi "https://microsoft.com"
 
       - name: 2. 가상 디스크(VHD) 생성 및 UEFI 파티션 포맷
         shell: pwsh
@@ -50,7 +55,7 @@ jobs:
           $diskpartScript | Out-File -FilePath D:\build\create_disk.txt -Encoding ASCII
           diskpart /s D:\build\create_disk.txt
 
-      - name: 3. ISO 마운트 및 Windows 이미지 적용 (DISM)
+      - name: 3. Tiny11 이미지 적용 및 VirtIO ARM64 드라이버·Edge 통합 (DISM)
         shell: pwsh
         run: |
           $mountResult = Mount-DiskImage -ImagePath "D:\build\win11.iso" -PassThru
@@ -62,6 +67,16 @@ jobs:
           dism /Apply-Image /ImageFile:"$wimPath" /Index:${{ github.event.inputs.image_index }} /ApplyDir:W:\
           Dismount-DiskImage -ImagePath "D:\build\win11.iso"
           Remove-Item "D:\build\win11.iso" -Force
+
+          $virtMount = Mount-DiskImage -ImagePath "D:\build\virtio.iso" -PassThru
+          $virtDrive = ($virtMount | Get-Volume).DriveLetter
+          dism /Image:W:\ /Add-Driver /Driver:"${virtDrive}:\" /Recurse /ForceUnsigned
+          Dismount-DiskImage -ImagePath "D:\build\virtio.iso"
+          Remove-Item "D:\build\virtio.iso" -Force
+
+          if (Test-Path D:\build\EdgeSetup.msi) {
+            Copy-Item "D:\build\EdgeSetup.msi" -Destination "W:\EdgeSetup.msi" -Force
+          }
 
       - name: 4. UEFI 부팅 파일(BCD) 생성 및 로컬 계정 우회 설정
         shell: pwsh
@@ -105,6 +120,6 @@ jobs:
       - name: 6. 새 windows11.img 업로드
         uses: actions/upload-artifact@v4
         with:
-          name: WindowsiOS-Fixed-IMG
+          name: WindowsiOS-Tiny11-IMG
           path: D:\build\out\windows11.img
           retention-days: 1
