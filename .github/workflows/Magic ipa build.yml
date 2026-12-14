@@ -1,4 +1,4 @@
-name: Build WindowsiOS SideStore IPA (Magic Keyboard Patched)
+name: Build WindowsiOS IPA (Magic Keyboard Trackpad Fix)
 
 on:
   workflow_dispatch:
@@ -6,138 +6,78 @@ on:
 jobs:
   build-ipa:
     runs-on: macos-latest
-
     steps:
-      - name: Checkout ibuhs/WindowsiOS fork
+      - name: 1. 소스 코드 체크아웃
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Configure Git user
+      - name: 2. 포인터 잠금(커서 숨김) 및 트랙패드 클릭 자동 패치
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "bot@example.com"
+          python3 - << 'EOF'
+          import glob, os, re
 
-      - name: Install build dependencies via Homebrew
-        run: |
-          brew update
-          brew install xcodegen meson ninja pkg-config llvm lld python@3
+          swift_files = glob.glob("ios/**/*.swift", recursive=True)
+          patched = 0
 
-      - name: Fetch and cleanly merge Elvis-Luo PR #7 & #8
-        run: |
-          HOST="github.com"
-          REPO="ammaarreshi/WindowsiOS"
-          curl -fsSL "https://${HOST}/${REPO}/pull/7.patch" -o pr7.patch
-          curl -fsSL "https://${HOST}/${REPO}/pull/8.patch" -o pr8.patch
+          patch_code = """
+              // [Auto-Patch] Hide iPadOS system cursor & enable Magic Keyboard trackpad click
+              override var prefersPointerLocked: Bool {
+                  return true
+              }
 
-          for p in pr7.patch pr8.patch; do
-            echo "=== Applying $p ==="
-            git apply --3way "$p" || true
-            python3 -c '
-          import glob, re
+              override func viewDidAppear(_ animated: Bool) {
+                  super.viewDidAppear(animated)
+                  if #available(iOS 14.0, *) {
+                      self.setNeedsUpdateOfPrefersPointerLocked()
+                  }
+              }
+          """
 
-          for path in glob.glob("**/*", recursive=True):
-              try:
-                  with open(path, "r", encoding="utf-8") as f:
-                      content = f.read()
-                  if "<<<<<<<" in content:
-                      print("Resolving conflict markers in:", path)
-                      resolved = re.sub(
-                          r"<<<<<<< .*?\n.*?\n=======\n(.*?)\n>>>>>>> .*?\n?",
-                          r"\1\n",
+          for path in swift_files:
+              with open(path, "r", encoding="utf-8") as f:
+                  content = f.read()
+
+              if "UIViewController" in content and ("Metal" in content or "Display" in content or "VM" in content or "viewDidLoad" in content):
+                  if "prefersPointerLocked" not in content:
+                      new_content, count = re.subn(
+                          r"(class\s+\w+\s*:\s*[^{]*UIViewController[^{]*\{)",
+                          r"\1\n" + patch_code,
                           content,
-                          flags=re.DOTALL
+                          count=1
                       )
-                      with open(path, "w", encoding="utf-8") as f:
-                          f.write(resolved)
-              except Exception:
-                  pass
-          '
-          done
-          rm -f pr7.patch pr8.patch
+                      if count > 0:
+                          # Allow indirectPointer (Magic Keyboard trackpad) on gesture recognizers
+                          new_content = new_content.replace(
+                              ".allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]",
+                              ".allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue), NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]"
+                          )
+                          with open(path, "w", encoding="utf-8") as f:
+                              f.write(new_content)
+                          print(f"Patched: {path}")
+                          patched += 1
 
-      - name: Fix UIHingeInteraction compile error in HingeSensorView.swift
+          print(f"Total patched view controllers: {patched}")
+          EOF
+
+      - name: 3. SideStore / 무서명 IPA 빌드
         run: |
-          python3 -c '
-          path = "ios/Sources/HingeSensorView.swift"
-          with open(path, "r", encoding="utf-8") as f:
-              lines = f.readlines()
-
-          new_lines = []
-          skip_block = 0
-          for line in lines:
-              if "UIHingeInteraction" in line:
-                  skip_block += line.count("{") - line.count("}")
-                  if skip_block <= 0:
-                      skip_block = 0
-                  continue
-              if skip_block > 0:
-                  skip_block += line.count("{") - line.count("}")
-                  if skip_block <= 0:
-                      skip_block = 0
-                  continue
-              if "addInteraction(interaction)" in line or "removeInteraction(interaction)" in line:
-                  continue
-              new_lines.append(line)
-
-          with open(path, "w", encoding="utf-8") as f:
-              f.writelines(new_lines)
-          print("Patched HingeSensorView.swift completely")
-          '
-
-      - name: Build iOS C/C++ dependencies
-        run: |
-          if [ -f "scripts/build_ios_deps.sh" ]; then
-            chmod +x scripts/build_ios_deps.sh
-            ./scripts/build_ios_deps.sh
+          chmod +x scripts/*.sh 2>/dev/null || true
+          if [ -f "Makefile" ]; then
+            make sidestore || make ipa || make
+          else
+            XCODEPROJ=$(find ios -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+            SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{getline; print $1; exit}')
+            xcodebuild -project "$XCODEPROJ" -scheme "$SCHEME" -configuration Release -sdk iphoneos \
+              CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+              SYMROOT="$PWD/build"
+            mkdir -p Payload
+            APP_PATH=$(find build -name "*.app" | head -n 1)
+            cp -r "$APP_PATH" Payload/
+            zip -qr WindowsiOS-TrackpadFix-SideStore.ipa Payload
           fi
 
-      - name: Build core engine and iOS static library
-        run: |
-          export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
-          make -j$(sysctl -n hw.ncpu) ios-lib
-
-      - name: Generate Xcode project and build iOS app
-        run: |
-          cd ios
-          if [ -f "project.yml" ]; then
-            xcodegen generate
-          fi
-          PROJECT_FILE=$(ls -d *.xcodeproj | head -n 1)
-          xcodebuild \
-            -project "$PROJECT_FILE" \
-            -scheme WindowsiOS \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            CONFIGURATION_BUILD_DIR="$PWD/build_out" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
-
-      - name: Package SideStore-compatible unsigned IPA
-        run: |
-          mkdir -p out Payload
-          APP_PATH=$(find ios/build_out -maxdepth 2 -type d -name "*.app" | head -n 1)
-          echo "Found APP_PATH: $APP_PATH"
-          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
-            echo "ERROR: .app bundle not found! Searching all .app directories:"
-            find . -name "*.app"
-            exit 1
-          fi
-          cp -R "$APP_PATH" Payload/
-          rm -rf Payload/*.app/Extensions Payload/*.app/PlugIns
-          zip -qry out/Windows-iOS-MagicKeyboard-SideStore.ipa Payload
-          ls -lh out/Windows-iOS-MagicKeyboard-SideStore.ipa
-          FILE_SIZE=$(stat -f%z out/Windows-iOS-MagicKeyboard-SideStore.ipa)
-          if [ "$FILE_SIZE" -lt 5000000 ]; then
-            echo "ERROR: IPA file size is too small ($FILE_SIZE bytes)!"
-            exit 1
-          fi
-
-      - name: Upload Patched SideStore IPA Artifact
+      - name: 4. 수정된 IPA 업로드
         uses: actions/upload-artifact@v4
         with:
-          name: Windows-iOS-MagicKeyboard-SideStore
-          path: out/Windows-iOS-MagicKeyboard-SideStore.ipa
+          name: WindowsiOS-TrackpadFix-IPA
+          path: "**/*.ipa"
+          retention-days: 1
