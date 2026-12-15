@@ -28,47 +28,47 @@ jobs:
             fi
           fi
 
-      - name: 2. Fix Xcode 26 SDK build errors & Apply Trackpad Cursor Lock
+      - name: 2. Fix iOS 26.5 SDK errors & Apply Magic Keyboard Trackpad Fix
         run: |
           python3 - << 'EOF'
-          import glob, os, re
+          import os, re
 
-          # 1) Fix UIHingeInteraction compile failure on Xcode 26 SDK
-          hinge_path = "ios/Sources/HingeSensorView.swift"
-          if os.path.exists(hinge_path):
-              with open(hinge_path, "r", encoding="utf-8") as f:
-                  h_code = f.read()
-              if "UIHingeInteraction" in h_code:
-                  # Replace UIHingeInteraction usage with safe no-op stub while keeping public interface
-                  h_code = re.sub(r"UIHingeInteraction\w*", "NSObject", h_code)
-                  h_code = re.sub(r"\.hingeAngle\b", ".hashValue", h_code)
-                  with open(hinge_path, "w", encoding="utf-8") as f:
-                      f.write(h_code)
-                  print("Fixed UIHingeInteraction in HingeSensorView.swift")
+          # 1) Fix LocalExternalDisplay.swift (UISceneAccessoryRegistration error in Xcode 26.6 / iOS 26.5 SDK)
+          ext_path = "ios/OnDevice/App/LocalExternalDisplay.swift"
+          if os.path.exists(ext_path):
+              with open(ext_path, "r", encoding="utf-8") as f:
+                  ext_code = f.read()
+              ext_code = re.sub(r".*UISceneAccessoryRegistration.*\n", "", ext_code)
+              ext_code = re.sub(r".*registerSceneAccessory.*\n", "", ext_code)
+              ext_code = re.sub(r".*unregisterSceneAccessory.*\n", "", ext_code)
+              with open(ext_path, "w", encoding="utf-8") as f:
+                  f.write(ext_code)
+              print("Fixed LocalExternalDisplay.swift for iOS 26.5 SDK")
 
-          # 2) Patch MetalDisplayView.swift / UIViewController for Magic Keyboard trackpad & cursor lock
-          for path in glob.glob("ios/**/*.swift", recursive=True):
-              with open(path, "r", encoding="utf-8") as f:
-                  content = f.read()
-              original = content
+          # 2) Patch MetalDisplayView.swift for Magic Keyboard trackpad cursor lock & click
+          metal_path = "ios/Sources/MetalDisplayView.swift"
+          if os.path.exists(metal_path):
+              with open(metal_path, "r", encoding="utf-8") as f:
+                  m_code = f.read()
 
-              if re.search(r"class\s+\w+\s*:\s*UIViewController\b", content) and "prefersPointerLocked" not in content:
-                  content = re.sub(
-                      r"(class\s+\w+\s*:\s*UIViewController\b[^{]*\{)",
-                      r"\1\n    override var prefersPointerLocked: Bool { return true }\n",
-                      content,
-                      count=1
-                  )
-
-              content = content.replace(
+              # Allow indirectPointer (Magic Keyboard trackpad) on gesture recognizers
+              m_code = m_code.replace(
                   ".allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]",
                   ".allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue), NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]"
               )
 
-              if content != original:
-                  with open(path, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print(f"Patched trackpad support in: {path}")
+              # Inject a container/hosting view controller or pointer lock helper if UIViewController exists
+              if re.search(r"class\s+\w+\s*:\s*UIViewController\b", m_code) and "prefersPointerLocked" not in m_code:
+                  m_code = re.sub(
+                      r"(class\s+\w+\s*:\s*UIViewController\b[^{]*\{)",
+                      r"\1\n    override var prefersPointerLocked: Bool { return true }\n",
+                      m_code,
+                      count=1
+                  )
+
+              with open(metal_path, "w", encoding="utf-8") as f:
+                  f.write(m_code)
+              print("Patched MetalDisplayView.swift")
           EOF
 
       - name: 3. Install tools
