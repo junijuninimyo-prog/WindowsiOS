@@ -39,16 +39,9 @@ jobs:
           patched = 0
 
           patch_code = """
-              // [Auto-Patch] Hide iPadOS system cursor & enable Magic Keyboard trackpad click
+              // [Auto-Patch] Hide iPadOS system cursor & enable Magic Keyboard trackpad
               override var prefersPointerLocked: Bool {
                   return true
-              }
-
-              override func viewDidAppear(_ animated: Bool) {
-                  super.viewDidAppear(animated)
-                  if #available(iOS 14.0, *) {
-                      self.setNeedsUpdateOfPrefersPointerLocked()
-                  }
               }
           """
 
