@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -35,39 +35,38 @@ jobs:
           python3 - << 'EOF'
           import glob, re
 
-          swift_files = glob.glob("**/*.swift", recursive=True)
+          # MetalDisplayView.swift 또는 실제 UIViewController 서브클래스만 정확히 타겟팅
+          swift_files = glob.glob("ios/**/*.swift", recursive=True)
           patched = 0
-
-          patch_code = """
-              // [Auto-Patch] Hide iPadOS system cursor & enable Magic Keyboard trackpad
-              override var prefersPointerLocked: Bool {
-                  return true
-              }
-          """
 
           for path in swift_files:
               with open(path, "r", encoding="utf-8") as f:
                   content = f.read()
 
-              if "UIViewController" in content and ("Metal" in content or "Display" in content or "VM" in content or "viewDidLoad" in content):
-                  if "prefersPointerLocked" not in content:
-                      new_content, count = re.subn(
-                          r"(class\s+\w+\s*:\s*[^{]*UIViewController[^{]*\{)",
-                          r"\1\n" + patch_code,
-                          content,
-                          count=1
-                      )
-                      if count > 0:
-                          new_content = new_content.replace(
-                              ".allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]",
-                              ".allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue), NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]"
-                          )
-                          with open(path, "w", encoding="utf-8") as f:
-                              f.write(new_content)
-                          print(f"Patched trackpad lock in: {path}")
-                          patched += 1
+              original = content
 
-          print(f"Total patched view controllers: {patched}")
+              # 1) UIViewController 서브클래스에 prefersPointerLocked 안전 주입
+              if re.search(r"class\s+\w+\s*:\s*UIViewController\b", content) and "prefersPointerLocked" not in content:
+                  content = re.sub(
+                      r"(class\s+\w+\s*:\s*UIViewController\b[^{]*\{)",
+                      r"\1\n    override var prefersPointerLocked: Bool { return true }\n",
+                      content,
+                      count=1
+                  )
+
+              # 2) 직접 터치 전용으로 제한된 제스처에 트랙패드(indirectPointer) 클릭 허용
+              content = content.replace(
+                  ".allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]",
+                  ".allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue), NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]"
+              )
+
+              if content != original:
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(content)
+                  print(f"Patched: {path}")
+                  patched += 1
+
+          print(f"Total patched files: {patched}")
           EOF
 
       - name: 3. Install tools
