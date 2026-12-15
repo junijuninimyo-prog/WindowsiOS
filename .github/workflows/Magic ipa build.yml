@@ -1,29 +1,41 @@
-name: Build WindowsiOS IPA (Magic Keyboard Trackpad Fix)
+name: Build WindowsiOS Native Touch & Trackpad IPA
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'patches/WindowsiOS-native-touch.patch'
+
+permissions:
+  contents: read
 
 jobs:
-  build-ipa:
+  build:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
-      - name: 1. 소스 코드 체크아웃
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@v4
 
-      - name: 2. 필수 빌드 도구 설치 (xcodegen, meson, ninja, pkg-config)
+      - name: 1. Apply native touch patch
         run: |
-          brew update
-          brew install xcodegen meson ninja pkg-config
+          if [ -f "patches/WindowsiOS-native-touch.patch" ]; then
+            if git apply --reverse --check patches/WindowsiOS-native-touch.patch 2>/dev/null; then
+              echo "Native touch patch already applied"
+            else
+              git apply --check patches/WindowsiOS-native-touch.patch
+              git apply patches/WindowsiOS-native-touch.patch
+              echo "Applied WindowsiOS-native-touch.patch"
+            fi
+          else
+            echo "No patches/WindowsiOS-native-touch.patch found, skipping."
+          fi
 
-      - name: 3. 포인터 잠금(커서 숨김) 및 트랙패드 클릭 자동 패치
+      - name: 2. Apply Magic Keyboard trackpad cursor lock & click patch
         run: |
           python3 - << 'EOF'
           import glob, re
 
-          swift_files = glob.glob("ios/**/*.swift", recursive=True)
+          swift_files = glob.glob("**/*.swift", recursive=True)
           patched = 0
 
           patch_code = """
@@ -59,45 +71,34 @@ jobs:
                           )
                           with open(path, "w", encoding="utf-8") as f:
                               f.write(new_content)
-                          print(f"Patched: {path}")
+                          print(f"Patched trackpad lock in: {path}")
                           patched += 1
 
           print(f"Total patched view controllers: {patched}")
           EOF
 
-      - name: 4. iOS 의존성 및 가상화 코어 라이브러리 빌드 (멀티코어 가속)
+      - name: 3. Install tools
+        run: brew install xcodegen meson ninja pkgconf libslirp python
+
+      - name: 4. Build native dependencies
         run: |
-          chmod +x scripts/*.sh 2>/dev/null || true
-          if [ -f "scripts/build_ios_deps.sh" ]; then
-            ./scripts/build_ios_deps.sh
-          fi
-          JOBS=$(sysctl -n hw.ncpu)
-          if [ -f "Makefile" ]; then
-            make -j"$JOBS" ios-lib || make -j"$JOBS"
-          fi
+          bash scripts/build_ios_deps.sh
+          make -j"$(sysctl -n hw.ncpu)" ios-lib
 
-      - name: 5. Xcode 프로젝트 생성 및 SideStore용 무서명 IPA 패키징
-        run: |
-          cd ios
-          if [ -f "project.yml" ]; then
-            xcodegen generate
-          fi
-          XCODEPROJ=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
-          SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{getline; print $1; exit}')
-          xcodebuild -project "$XCODEPROJ" -scheme "$SCHEME" -configuration Release -sdk iphoneos \
-            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-            SYMROOT="$PWD/build"
+      - name: 5. Build SideStore IPA
+        run: bash scripts/build_windowsios_local.sh sidestore
 
-          mkdir -p Payload
-          APP_PATH=$(find build -name "*.app" | head -n 1)
-          cp -r "$APP_PATH" Payload/
-          # SideStore 번들 ID 충돌 방지용 Extensions 제거 (StikDebug/LocalDevVPN 연동용)
-          rm -rf Payload/*.app/Extensions Payload/*.app/PlugIns
-          zip -qr ../WindowsiOS-TrackpadFix-SideStore.ipa Payload
-
-      - name: 6. 수정된 SideStore IPA 업로드
+      - name: 6. Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WindowsiOS-TrackpadFix-IPA
-          path: WindowsiOS-TrackpadFix-SideStore.ipa
-          retention-days: 1
+          name: WindowsiOS-native-touch-trackpad
+          path: build/Windows-iOS-*-SideStore.ipa
+          if-no-files-found: error
+
+      - name: Upload dependency logs on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: dependency-logs
+          path: work/ios_deps_build/*.log
+          if-no-files-found: ignore
